@@ -92,8 +92,14 @@ public class PseudoTerminalHelpers {
             }
         }
 
+#if os(macOS)
+        if #unavailable(macOS 26) {
+            return spawnWithoutControllingTerminal(executable: cExecutable, args: cArgs.base, env: cEnv.base, currentDirectory: cCurrentDirectory, desiredWindowSize: &desiredWindowSize)
+        }
+#endif
+
         var master: Int32 = 0
-        
+
         let pid = forkpty(&master, nil, nil, &desiredWindowSize)
         if pid < 0 {
             return nil
@@ -108,6 +114,54 @@ public class PseudoTerminalHelpers {
         }
         return (pid, master)
     }
+
+#if os(macOS)
+    /// Starts the child on a fresh pty without making that pty its controlling terminal.
+    ///
+    /// Before macOS 26, the App Sandbox refuses `TIOCSCTTY`, and `forkpty()`'s child
+    /// exits inside `login_tty` ("forkpty: login_tty could't make controlling tty")
+    /// before it ever execs. A sandboxed host, such as a screensaver appex, then never
+    /// gets its child at all. Here the pty is opened directly, and the child is
+    /// `posix_spawn`ed in a session of its own with the pty slave on fds 0-2.
+    ///
+    /// The child still sees a tty on stdin, stdout and stderr, so termios and window-size
+    /// ioctls work. Without a controlling terminal it loses job control and
+    /// kernel-sent `SIGWINCH`. Being a session leader keeps its process group equal
+    /// to its pid, as under `forkpty()`, so `kill(-pid, ...)` still reaches
+    /// everything it spawns.
+    private static func spawnWithoutControllingTerminal (executable: UnsafeMutablePointer<CChar>, args: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>, env: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>, currentDirectory: UnsafeMutablePointer<CChar>?, desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32)?
+    {
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        guard openpty(&master, &slave, nil, nil, &desiredWindowSize) == 0 else {
+            return nil
+        }
+        defer { close(slave) }
+
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        posix_spawn_file_actions_adddup2(&fileActions, slave, STDIN_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, slave, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, slave, STDERR_FILENO)
+        if let currentDirectory {
+            posix_spawn_file_actions_addchdir_np(&fileActions, currentDirectory)
+        }
+
+        var attributes: posix_spawnattr_t?
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        // A new session (as forkpty gives) and nothing of the host's leaking past fds 0-2.
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, executable, &fileActions, &attributes, args, env) == 0 else {
+            close(master)
+            return nil
+        }
+        return (pid, master)
+    }
+#endif
     
     /**
      * Sets the window size of the underlying pseudo terminal.
